@@ -1,0 +1,7 @@
+{
+    "uuid": "helloworld@example.com",
+    "name": "Hello World",
+    "description": "A minimal GNOME Shell extension that adds a button to the top panel",
+    "shell-version": ["42"],
+    "url": ""
+}

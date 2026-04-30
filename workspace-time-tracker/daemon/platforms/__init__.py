@@ -25,7 +25,9 @@ class WorkspaceSource(ABC):
     async def subscribe(self, on_switch) -> None:
         """Subscribe to workspace switch events.
 
-        on_switch(old_index: int, new_index: int) is called on every switch.
+        on_switch(old_index: int, new_index: int, timestamp_ms: float | None)
+        is called on every switch. timestamp_ms is the platform-reported time
+        of the switch in milliseconds since epoch (or None if unavailable).
         """
 
     @abstractmethod

@@ -5,7 +5,7 @@ import pytest
 from unittest.mock import patch
 from datetime import datetime, timedelta
 
-from db import DB
+from db import DB, AmbiguousTaskName
 
 # We need to import from wt but it imports `from platforms import get_source`
 # at the top-level of some functions. Patch _get_current_workspace for commands
@@ -177,6 +177,45 @@ class TestCmdEnd:
         args = argparse.Namespace(name=None, ws=5, at=None, ago=None)
         with pytest.raises(SystemExit):
             wt.cmd_end(args, db)
+
+    def test_end_ambiguous_name_exits(self, db, capsys):
+        # Two active tasks with the same name
+        with patch.object(wt, '_get_current_workspace', return_value=0):
+            wt.cmd_start(
+                argparse.Namespace(name="dup", ws=0, at=None, ago=None), db
+            )
+        with patch.object(wt, '_get_current_workspace', return_value=1):
+            wt.cmd_start(
+                argparse.Namespace(name="dup", ws=1, at=None, ago=None), db
+            )
+
+        args = argparse.Namespace(name="dup", ws=None, at=None, ago=None)
+        with pytest.raises(SystemExit):
+            wt.cmd_end(args, db)
+        # User-facing error mentions disambiguation
+        assert "disambiguate" in capsys.readouterr().err.lower()
+
+
+class TestArgparseValidation:
+    def test_negative_ws_rejected_on_start(self):
+        parser = argparse.ArgumentParser()
+        sub = parser.add_subparsers(dest="command")
+        p = sub.add_parser("start")
+        p.add_argument("name")
+        p.add_argument("--ws", type=wt._ws_index)
+
+        with pytest.raises(SystemExit):
+            parser.parse_args(["start", "foo", "--ws", "-1"])
+
+    def test_zero_ws_accepted(self):
+        assert wt._ws_index("0") == 0
+
+    def test_positive_ws_accepted(self):
+        assert wt._ws_index("3") == 3
+
+    def test_non_int_rejected(self):
+        with pytest.raises(argparse.ArgumentTypeError):
+            wt._ws_index("abc")
 
 
 # ── cmd_rename ─────────────────────────────────────────────

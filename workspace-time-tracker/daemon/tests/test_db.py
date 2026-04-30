@@ -2,7 +2,7 @@
 
 import time
 import pytest
-from db import DB
+from db import DB, AmbiguousTaskName
 
 
 @pytest.fixture
@@ -85,6 +85,21 @@ class TestGetTaskByName:
     def test_returns_none_for_missing(self, db):
         assert db.get_task_by_name("nope") is None
 
+    def test_raises_on_ambiguous_name(self, db):
+        t1 = db.create_task("dup")
+        t2 = db.create_task("dup")
+        db.assign_task(t1, 0)
+        db.assign_task(t2, 1)
+        with pytest.raises(AmbiguousTaskName):
+            db.get_task_by_name("dup")
+
+    def test_not_ambiguous_when_one_ended(self, db):
+        t1 = db.create_task("dup")
+        t2 = db.create_task("dup")
+        db.end_task(t1)
+        # Only the active one matches
+        assert db.get_task_by_name("dup")["id"] == t2
+
 
 # ── Assignments ────────────────────────────────────────────
 
@@ -143,6 +158,31 @@ class TestSwapTasks:
 
 
 # ── Intervals ──────────────────────────────────────────────
+
+
+class TestIntervalUniqueness:
+    def test_partial_unique_index_blocks_duplicate_open(self, db):
+        """The partial unique index on (task_id) WHERE end_time IS NULL must
+        prevent any second open interval, even if the read-then-insert
+        check is skipped (which open_interval avoids by using INSERT OR
+        IGNORE). Verify by attempting raw insert."""
+        tid = db.create_task("a")
+        db.open_interval(tid, at="2026-04-06T10:00:00")
+        with pytest.raises(Exception):
+            db._conn.execute(
+                "INSERT INTO intervals (task_id, start_time) VALUES (?, ?)",
+                (tid, "2026-04-06T10:05:00"),
+            )
+
+    def test_open_interval_idempotent(self, db):
+        """Calling open_interval twice should leave exactly one open
+        interval, with the original start_time preserved."""
+        tid = db.create_task("a")
+        db.open_interval(tid, at="2026-04-06T10:00:00")
+        db.open_interval(tid, at="2026-04-06T10:05:00")
+        intervals = db.get_intervals(tid)
+        assert len(intervals) == 1
+        assert intervals[0]["start_time"] == "2026-04-06T10:00:00"
 
 
 class TestIntervals:
@@ -284,6 +324,17 @@ class TestGetTasksWithTime:
         tasks = db.get_tasks_with_time(since="2026-04-06T00:00:00")
         assert len(tasks) == 0
 
+    def test_midnight_crossing_interval_clamped(self, db):
+        """An interval from 23:00 to 02:00 next day should contribute its
+        post-midnight portion (2h) to today's report, not all 3h, and not 0h."""
+        tid = db.create_task("late")
+        db.open_interval(tid, at="2026-04-05T23:00:00")
+        db.close_interval(tid, at="2026-04-06T02:00:00")
+
+        tasks = db.get_tasks_with_time(since="2026-04-06T00:00:00")
+        assert len(tasks) == 1
+        assert tasks[0]["total_seconds"] == 7200  # 2 hours, not 3
+
 
 class TestGetAllIntervals:
     def test_includes_task_name(self, db):
@@ -301,3 +352,157 @@ class TestGetAllIntervals:
 
         assert len(db.get_all_intervals(since="2026-04-06T00:00:00")) == 0
         assert len(db.get_all_intervals(since="2026-04-05T00:00:00")) == 1
+
+    def test_includes_midnight_crossing(self, db):
+        """An interval that starts before `since` but ends after it must be
+        included so the timeline is complete."""
+        tid = db.create_task("late")
+        db.open_interval(tid, at="2026-04-05T23:00:00")
+        db.close_interval(tid, at="2026-04-06T02:00:00")
+
+        intervals = db.get_all_intervals(since="2026-04-06T00:00:00")
+        assert len(intervals) == 1
+
+
+class TestTransaction:
+    def test_rollback_on_error(self, db):
+        try:
+            with db.transaction():
+                db.create_task("a")
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        assert db.get_task_by_name("a") is None
+
+    def test_commit_on_success(self, db):
+        with db.transaction():
+            db.create_task("a")
+        assert db.get_task_by_name("a") is not None
+
+
+class TestOpenIntervalToday:
+    """Regression for the datetime('now','localtime') text-format mismatch.
+
+    Previously the runtime "now" was emitted as 'YYYY-MM-DD HH:MM:SS' (with a
+    space), while `since` is 'YYYY-MM-DDT00:00:00' (with a T). Same-day text
+    comparison treated the space as less-than T, so any open interval that
+    started today disappeared from today's report. Use a tiny since window to
+    catch the mismatch deterministically without relying on wall-clock date.
+    """
+
+    def test_open_interval_appears_in_get_tasks_with_time(self, db):
+        from datetime import datetime as _dt, timedelta as _td
+        tid = db.create_task("active")
+        start = _dt.now() - _td(minutes=10)
+        db.open_interval(tid, at=start.isoformat(timespec="seconds"))
+
+        since = (_dt.now() - _td(hours=1)).isoformat(timespec="seconds")
+        tasks = db.get_tasks_with_time(since=since)
+        assert len(tasks) == 1
+        assert tasks[0]["name"] == "active"
+        assert tasks[0]["total_seconds"] > 0
+
+    def test_open_interval_appears_in_get_all_intervals(self, db):
+        from datetime import datetime as _dt, timedelta as _td
+        tid = db.create_task("active")
+        start = _dt.now() - _td(minutes=10)
+        db.open_interval(tid, at=start.isoformat(timespec="seconds"))
+
+        since = (_dt.now() - _td(hours=1)).isoformat(timespec="seconds")
+        intervals = db.get_all_intervals(since=since)
+        assert len(intervals) == 1
+
+
+class TestMigration:
+    """Existing DBs may have multiple open intervals per task from before the
+    partial unique index existed. DB() must clean those up rather than crash.
+    """
+
+    def test_pre_existing_duplicate_open_intervals_are_healed(self, tmp_path):
+        path = tmp_path / "legacy.db"
+        # Create a DB without the unique index, insert duplicate open
+        # intervals, then close and reopen via DB() (which must migrate).
+        import sqlite3
+        conn = sqlite3.connect(str(path))
+        conn.executescript(
+            "CREATE TABLE tasks (id INTEGER PRIMARY KEY, name TEXT, "
+            "  created_at TEXT, ended_at TEXT);"
+            "CREATE TABLE intervals (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+            "  task_id INTEGER, start_time TEXT, end_time TEXT);"
+        )
+        conn.execute("INSERT INTO tasks VALUES (1, 'legacy', '2026-04-06T10:00:00', NULL)")
+        conn.execute(
+            "INSERT INTO intervals (task_id, start_time, end_time) "
+            "VALUES (1, '2026-04-06T10:00:00', NULL)"
+        )
+        conn.execute(
+            "INSERT INTO intervals (task_id, start_time, end_time) "
+            "VALUES (1, '2026-04-06T10:30:00', NULL)"
+        )
+        conn.execute(
+            "INSERT INTO intervals (task_id, start_time, end_time) "
+            "VALUES (1, '2026-04-06T11:00:00', NULL)"
+        )
+        conn.commit()
+        conn.close()
+
+        # Should not raise — migration heals duplicates first
+        d = DB(path=path)
+        try:
+            # Exactly one open interval remains: the earliest one. The
+            # duplicates are removed outright, since the earliest interval
+            # has been open continuously and already covers their span.
+            open_count = d._conn.execute(
+                "SELECT COUNT(*) AS c FROM intervals WHERE end_time IS NULL"
+            ).fetchone()["c"]
+            assert open_count == 1
+            # Only the earliest survives — the duplicates are deleted, not
+            # closed (closing them would double-count time inside the
+            # earliest interval's span).
+            rows = d._conn.execute(
+                "SELECT start_time, end_time FROM intervals ORDER BY start_time"
+            ).fetchall()
+            assert len(rows) == 1
+            assert rows[0]["start_time"] == "2026-04-06T10:00:00"
+            assert rows[0]["end_time"] is None
+        finally:
+            d.close()
+
+    def test_migration_does_not_touch_clean_db(self, tmp_path):
+        """Running migration on a DB with no duplicate open intervals is a no-op."""
+        d = DB(path=tmp_path / "clean.db")
+        tid = d.create_task("a")
+        d.open_interval(tid, at="2026-04-06T10:00:00")
+        d.close_interval(tid, at="2026-04-06T11:00:00")
+        d.open_interval(tid, at="2026-04-06T12:00:00")
+        d.close()
+
+        # Reopen — migration runs again
+        d = DB(path=tmp_path / "clean.db")
+        try:
+            count = d._conn.execute(
+                "SELECT COUNT(*) AS c FROM intervals"
+            ).fetchone()["c"]
+            assert count == 2  # closed + open, both preserved
+        finally:
+            d.close()
+
+
+class TestNegativeWorkspaceSafety:
+    def test_swap_does_not_collide_with_negative_index(self, db):
+        """Even if an assignment for ws=-1 existed (e.g. legacy data),
+        swap_tasks should not corrupt it because it now uses a sentinel
+        far below any real or pathological workspace index."""
+        t1 = db.create_task("a")
+        t2 = db.create_task("b")
+        t3 = db.create_task("c")
+        db.assign_task(t1, 0)
+        db.assign_task(t2, 1)
+        db.assign_task(t3, -1)  # pathological pre-existing assignment
+
+        db.swap_tasks(0, 1)
+
+        # Pre-existing -1 assignment should be untouched
+        assert db.get_task_by_workspace(-1)["id"] == t3
+        assert db.get_task_by_workspace(0)["name"] == "b"
+        assert db.get_task_by_workspace(1)["name"] == "a"

@@ -1,0 +1,21 @@
+/* ─────────────────────────────────────────────────────────────
+ * GNOME Shell uses CSS, but NOT browser CSS.
+ * It uses St (Shell Toolkit) CSS, which supports a SUBSET:
+ *
+ * Supported:
+ *   color, background-color, border, border-radius,
+ *   padding, margin, font-size, font-weight, font-family,
+ *   width, height, min-width, min-height, max-width, max-height,
+ *   box-shadow, text-shadow, opacity, transition
+ *
+ * NOT supported:
+ *   display (no flexbox/grid!), position, z-index, float,
+ *   overflow, transform, @media queries, CSS variables,
+ *   most pseudo-elements
+ *
+ * Layout is done via St.BoxLayout (horizontal/vertical),
+ * Clutter constraints, and widget properties — not CSS.
+ * ───────────────────────────────────────────────────────────── */
+
+/* Style classes are set via widget.add_style_class_name('my-class') */
+/* or widget.style_class = 'my-class' in JS */

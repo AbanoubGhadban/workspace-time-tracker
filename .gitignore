@@ -30,5 +30,8 @@ gschemas.compiled
 # Environment
 .env
 
+# Claude Code state
+.claude/
+
 # Conversation context (not project content)
 CONTEXT.md

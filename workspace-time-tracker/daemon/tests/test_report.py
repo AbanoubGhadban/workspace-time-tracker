@@ -72,6 +72,24 @@ class TestTextReport:
         assert "Timeline" in report
         assert "10:00" in report
 
+    def test_midnight_crossing_clamped_in_timeline_and_header(self, db):
+        """The text report header bounds, timeline starts and per-row
+        durations must match the clamped task totals — otherwise the
+        summary contradicts the timeline."""
+        tid = db.create_task("late")
+        db.open_interval(tid, at="2026-04-05T23:00:00")
+        db.close_interval(tid, at="2026-04-06T02:00:00")
+
+        report = generate_text_report(db, since="2026-04-06T00:00:00")
+        # Total is 2h
+        assert "2h 00m" in report
+        # Header should start at 00:00, not 23:00
+        assert "00:00 → 02:00" in report
+        # Timeline row should also start at 00:00
+        assert "00:00 - 02:00" in report
+        # 23:00 must not appear anywhere — we're reporting since midnight
+        assert "23:00" not in report
+
     def test_multiple_tasks_show_proportions(self, db):
         t1 = db.create_task("a")
         t2 = db.create_task("b")
@@ -123,3 +141,18 @@ class TestJsonReport:
     def test_empty_report(self, db):
         result = json.loads(generate_json_report(db, since="2026-04-06T00:00:00"))
         assert result["tasks"] == []
+
+    def test_midnight_crossing_seconds_clamped(self, db):
+        """When `since` is provided, per-interval JSON seconds must reflect
+        the same clamped window as task totals. Otherwise the timeline
+        contradicts the totals."""
+        tid = db.create_task("late")
+        db.open_interval(tid, at="2026-04-05T23:00:00")
+        db.close_interval(tid, at="2026-04-06T02:00:00")
+
+        result = json.loads(generate_json_report(db, since="2026-04-06T00:00:00"))
+        task = result["tasks"][0]
+        assert task["total_seconds"] == 7200
+        assert task["intervals"][0]["seconds"] == 7200
+        # The reported start should be the clamped boundary, not 23:00
+        assert task["intervals"][0]["start"] == "2026-04-06T00:00:00"

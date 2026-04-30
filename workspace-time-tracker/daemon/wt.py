@@ -19,8 +19,21 @@ import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from db import DB
+from db import DB, AmbiguousTaskName
 from report import format_duration, generate_text_report, generate_json_report
+
+
+def _ws_index(value):
+    """argparse type for a 0-based workspace index. Rejects negatives."""
+    try:
+        i = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"'{value}' is not an integer")
+    if i < 0:
+        raise argparse.ArgumentTypeError(
+            f"workspace index must be >= 0 (got {i})"
+        )
+    return i
 
 REPORTS_DIR = Path.home() / ".local" / "share" / "workspace-tracker" / "reports"
 
@@ -108,97 +121,109 @@ def cmd_daemon(args, db):
 
 def cmd_start(args, db):
     ws = _resolve_workspace(args)
-    existing = db.get_task_by_workspace(ws)
-    if existing:
-        print(
-            f"WS {ws + 1} already has '{existing['name']}'. End it first.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
     start_time = _resolve_time(args)
-    task_id = db.create_task(args.name, at=start_time)
-    db.assign_task(task_id, ws)
+    # Capture current workspace BEFORE taking the write lock so we don't
+    # hold the DB while doing a D-Bus round-trip.
     current_ws = _get_current_workspace()
-    if current_ws == ws:
-        db.open_interval(task_id, at=start_time)
+    with db.transaction():
+        existing = db.get_task_by_workspace(ws)
+        if existing:
+            print(
+                f"WS {ws + 1} already has '{existing['name']}'. End it first.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+        task_id = db.create_task(args.name, at=start_time)
+        db.assign_task(task_id, ws)
+        if current_ws == ws:
+            db.open_interval(task_id, at=start_time)
     suffix = f" (as of {start_time[11:16]})" if start_time else ""
     print(f"Started '{args.name}' on WS {ws + 1}{suffix}")
 
 
 def cmd_end(args, db):
-    if args.name:
-        task = db.get_task_by_name(args.name)
-        if not task:
-            print(f"No active task named '{args.name}'", file=sys.stderr)
-            sys.exit(1)
-    else:
-        ws = _resolve_workspace(args)
-        task = db.get_task_by_workspace(ws)
-        if not task:
-            print(f"No task on WS {ws + 1}", file=sys.stderr)
-            sys.exit(1)
-
     end_time = _resolve_time(args)
-    db.close_interval(task["id"], at=end_time)
-    total = db.get_task_total_seconds(task["id"])
-    db.end_task(task["id"], at=end_time)
-    db.unassign_task(task["id"])
+    with db.transaction():
+        if args.name:
+            try:
+                task = db.get_task_by_name(args.name)
+            except AmbiguousTaskName as e:
+                print(str(e), file=sys.stderr)
+                sys.exit(1)
+            if not task:
+                print(f"No active task named '{args.name}'", file=sys.stderr)
+                sys.exit(1)
+        else:
+            ws = _resolve_workspace(args)
+            task = db.get_task_by_workspace(ws)
+            if not task:
+                print(f"No task on WS {ws + 1}", file=sys.stderr)
+                sys.exit(1)
+
+        db.close_interval(task["id"], at=end_time)
+        total = db.get_task_total_seconds(task["id"])
+        db.end_task(task["id"], at=end_time)
+        db.unassign_task(task["id"])
     suffix = f" (as of {end_time[11:16]})" if end_time else ""
     print(f"Ended '{task['name']}' \u2014 total: {format_duration(total)}{suffix}")
 
 
 def cmd_move(args, db):
     to_ws = args.to
-    if args.name:
-        task = db.get_task_by_name(args.name)
-    else:
-        ws = _resolve_workspace(args)
-        task = db.get_task_by_workspace(ws)
-
-    if not task:
-        print("Task not found.", file=sys.stderr)
-        sys.exit(1)
-
-    existing = db.get_task_by_workspace(to_ws)
-    if existing:
-        print(
-            f"WS {to_ws + 1} already has '{existing['name']}'.",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-
-    db.close_interval(task["id"])
-    db.move_task(task["id"], to_ws)
-
     current_ws = _get_current_workspace()
-    if current_ws == to_ws:
-        db.open_interval(task["id"])
+    with db.transaction():
+        if args.name:
+            try:
+                task = db.get_task_by_name(args.name)
+            except AmbiguousTaskName as e:
+                print(str(e), file=sys.stderr)
+                sys.exit(1)
+        else:
+            ws = _resolve_workspace(args)
+            task = db.get_task_by_workspace(ws)
+
+        if not task:
+            print("Task not found.", file=sys.stderr)
+            sys.exit(1)
+
+        existing = db.get_task_by_workspace(to_ws)
+        if existing:
+            print(
+                f"WS {to_ws + 1} already has '{existing['name']}'.",
+                file=sys.stderr,
+            )
+            sys.exit(1)
+
+        db.close_interval(task["id"])
+        db.move_task(task["id"], to_ws)
+        if current_ws == to_ws:
+            db.open_interval(task["id"])
 
     print(f"Moved '{task['name']}' \u2192 WS {to_ws + 1}")
 
 
 def cmd_swap(args, db):
-    t1 = db.get_task_by_workspace(args.ws1)
-    t2 = db.get_task_by_workspace(args.ws2)
-
-    if not t1 and not t2:
-        print("Both workspaces are empty.", file=sys.stderr)
-        sys.exit(1)
-
     current_ws = _get_current_workspace()
+    with db.transaction():
+        t1 = db.get_task_by_workspace(args.ws1)
+        t2 = db.get_task_by_workspace(args.ws2)
 
-    if t1:
-        db.close_interval(t1["id"])
-    if t2:
-        db.close_interval(t2["id"])
+        if not t1 and not t2:
+            print("Both workspaces are empty.", file=sys.stderr)
+            sys.exit(1)
 
-    db.swap_tasks(args.ws1, args.ws2)
+        if t1:
+            db.close_interval(t1["id"])
+        if t2:
+            db.close_interval(t2["id"])
 
-    # Resume tracking on whichever task is now under the cursor
-    if current_ws == args.ws1 and t2:
-        db.open_interval(t2["id"])
-    elif current_ws == args.ws2 and t1:
-        db.open_interval(t1["id"])
+        db.swap_tasks(args.ws1, args.ws2)
+
+        # Resume tracking on whichever task is now under the cursor
+        if current_ws == args.ws1 and t2:
+            db.open_interval(t2["id"])
+        elif current_ws == args.ws2 and t1:
+            db.open_interval(t1["id"])
 
     n1 = t1["name"] if t1 else "(empty)"
     n2 = t2["name"] if t2 else "(empty)"
@@ -206,12 +231,13 @@ def cmd_swap(args, db):
 
 
 def cmd_rename(args, db):
-    ws = _resolve_workspace(args)
-    task = db.get_task_by_workspace(ws)
-    if not task:
-        print(f"No task on WS {ws + 1}", file=sys.stderr)
-        sys.exit(1)
-    db.rename_task(task["id"], args.name)
+    with db.transaction():
+        ws = _resolve_workspace(args)
+        task = db.get_task_by_workspace(ws)
+        if not task:
+            print(f"No task on WS {ws + 1}", file=sys.stderr)
+            sys.exit(1)
+        db.rename_task(task["id"], args.name)
     print(f"Renamed \u2192 '{args.name}'")
 
 
@@ -262,27 +288,28 @@ def main():
 
     p = sub.add_parser("start", help="Start a task")
     p.add_argument("name", help="Task name")
-    p.add_argument("--ws", type=int, help="Workspace index (0-based)")
+    p.add_argument("--ws", type=_ws_index, help="Workspace index (0-based)")
     p.add_argument("--at", help="Start time as HH:MM (e.g. 09:00)")
     p.add_argument("--ago", help="How long ago it started (e.g. 1h, 30m, 1h30m)")
 
     p = sub.add_parser("end", help="End a task")
     p.add_argument("name", nargs="?", help="Task name (or uses current workspace)")
-    p.add_argument("--ws", type=int, help="Workspace index")
+    p.add_argument("--ws", type=_ws_index, help="Workspace index")
     p.add_argument("--at", help="End time as HH:MM (e.g. 14:30)")
     p.add_argument("--ago", help="How long ago it ended (e.g. 1h, 30m, 1h30m)")
 
     p = sub.add_parser("move", help="Move task to another workspace")
     p.add_argument("name", nargs="?", help="Task name (or uses current workspace)")
-    p.add_argument("--to", type=int, required=True, help="Target workspace (0-based)")
+    p.add_argument("--to", type=_ws_index, required=True,
+                   help="Target workspace (0-based)")
 
     p = sub.add_parser("swap", help="Swap tasks between two workspaces")
-    p.add_argument("ws1", type=int, help="First workspace (0-based)")
-    p.add_argument("ws2", type=int, help="Second workspace (0-based)")
+    p.add_argument("ws1", type=_ws_index, help="First workspace (0-based)")
+    p.add_argument("ws2", type=_ws_index, help="Second workspace (0-based)")
 
     p = sub.add_parser("rename", help="Rename current workspace's task")
     p.add_argument("name", help="New task name")
-    p.add_argument("--ws", type=int, help="Workspace index")
+    p.add_argument("--ws", type=_ws_index, help="Workspace index")
 
     sub.add_parser("status", help="Show active tasks")
 
