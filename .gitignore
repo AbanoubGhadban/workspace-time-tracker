@@ -7,6 +7,7 @@ venv/
 *.egg-info/
 dist/
 build/
+.pytest_cache/
 
 # GNOME Extension
 gschemas.compiled
@@ -28,3 +29,9 @@ gschemas.compiled
 
 # Environment
 .env
+
+# Claude Code state
+.claude/
+
+# Conversation context (not project content)
+CONTEXT.md
